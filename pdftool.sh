@@ -165,6 +165,18 @@ check_dependencies() {
   exit 1
 }
 
+# qpdf exits with 3 when it succeeded but printed warnings. The output is usable,
+# so treat that as success and only report real errors (2) as failures.
+run_qpdf() {
+  local rc=0
+  qpdf "$@" || rc=$?
+  if (( rc == 3 )); then
+    echo -e "${YELLOW}⚠️  Finished with warnings: the source PDF has minor problems.${RESET}" >&2
+    return 0
+  fi
+  return "$rc"
+}
+
 is_encrypted() {
   local file="$1"
   if qpdf --show-encryption "$file" 2>/dev/null | grep -q "not encrypted"; then
@@ -191,7 +203,7 @@ validate_pdf() {
   fi
 
   # 3. Structural validity check
-  if ! qpdf --check "$file" >/dev/null 2>&1; then
+  if ! run_qpdf --check "$file" >/dev/null 2>&1; then
     if ! is_encrypted "$file"; then
       echo -e "${RED}❌ Error: This is a structurally invalid or unreadable PDF.${RESET}" >&2
       return 1
@@ -337,7 +349,10 @@ batch_process() {
 
   echo -e "${CYAN}\n📂 Launching nnn for multi-select...${RESET}"
   # Read selected files into an array
-  mapfile -t files < <(pick_file "$action" "multi") || return 1
+  # Capture first: a failure inside < <(...) would go unnoticed.
+  local selection
+  selection=$(pick_file "$action" "multi") || return 1
+  mapfile -t files <<< "$selection"
 
   echo -e "${GREEN}📂 Starting batch $action...${RESET}"
 
@@ -355,7 +370,7 @@ batch_process() {
       "decrypt")
         output=$(safe_output_name "${base}_decrypted" "pdf")
         echo -e "🔓 ${CYAN}Decrypting → ${RESET}$output"
-        qpdf --password="$pw" --decrypt "$file" "$output" \
+        run_qpdf --password="$pw" --decrypt "$file" "$output" \
           && echo -e "${GREEN}✅ Success!${RESET}" \
           || echo -e "${RED}❌ Failed: $file${RESET}"
         ;;
@@ -363,7 +378,7 @@ batch_process() {
       "encrypt")
         output=$(safe_output_name "${base}_locked" "pdf")
         echo -e "🔐 ${CYAN}Encrypting → ${RESET}$output"
-        qpdf --encrypt "$pw" "$pw" 256 -- "$file" "$output" \
+        run_qpdf --encrypt "$pw" "$pw" 256 -- "$file" "$output" \
           && echo -e "${GREEN}✅ Success!${RESET}" \
           || echo -e "${RED}❌ Failed: $file${RESET}"
         ;;
@@ -375,7 +390,10 @@ batch_process() {
 
 merge_pdfs() {
   echo -e "${CYAN}📎 Select PDFs to merge (in order):${RESET}"
-  mapfile -t files < <(pick_file "merge" "multi") || return 1
+  # Capture first: a failure inside < <(...) would go unnoticed.
+  local selection
+  selection=$(pick_file "merge" "multi") || return 1
+  mapfile -t files <<< "$selection"
 
   echo -e "${CYAN}✨ Merging…${RESET}"
 
@@ -383,7 +401,7 @@ merge_pdfs() {
   [[ -z "$name" ]] && name="merged"
   output=$(safe_output_name "$name" "pdf")
 
-  qpdf --empty --pages "${files[@]}" -- "$output" \
+  run_qpdf --empty --pages "${files[@]}" -- "$output" \
     && echo -e "${GREEN}✅ Merged: $output${RESET}" \
     || echo -e "${RED}❌ Merge failed${RESET}"
 }
@@ -395,7 +413,7 @@ split_pdf() {
   base="${file%.*}_split"
   output=$(safe_output_name "$base" "pdf")
 
-  qpdf "$file" --pages "$file" "$range" -- "$output" \
+  run_qpdf "$file" --pages "$file" "$range" -- "$output" \
     && echo -e "${GREEN}✅ Created: $output${RESET}" \
     || echo -e "${RED}❌ Split failed${RESET}"
 }
@@ -489,7 +507,7 @@ run_interactive() {
             break
           fi
 
-          if qpdf --password="$pw" --decrypt "$file" "$output"; then
+          if run_qpdf --password="$pw" --decrypt "$file" "$output"; then
             echo -e "${GREEN}✅ Decrypted: ${RESET}$output"
             break
           else
@@ -520,7 +538,7 @@ run_interactive() {
             continue
           fi
 
-          if qpdf --encrypt "$newpw" "$newpw" 256 -- "$file" "$output"; then
+          if run_qpdf --encrypt "$newpw" "$newpw" 256 -- "$file" "$output"; then
             echo -e "${GREEN}🔐 Encrypted: ${RESET}$output"
           else
             echo -e "${RED}❌ Encryption failed.${RESET}"
@@ -596,16 +614,27 @@ main() {
       if [[ "$action" == "decrypt" ]]; then
         read -sp "🔑 Enter password to unlock: " password
       else
+        local confirm
         read -sp "🔑 Set new password: " password
+        echo
+        read -sp "🔑 Confirm new password: " confirm
+        if [[ "$password" != "$confirm" ]]; then
+          echo -e "\n${RED}❌ Passwords do not match.${RESET}"
+          return 1
+        fi
       fi
       echo
+      if [[ -z "$password" ]]; then
+        echo -e "${RED}❌ Password cannot be empty.${RESET}"
+        return 1
+      fi
     fi
 
     base="${file%.*}"
 
     if [[ "$action" == "decrypt" ]]; then
       output=$(safe_output_name "${base}_decrypted" "pdf")
-      if qpdf --password="$password" --decrypt "$file" "$output"; then
+      if run_qpdf --password="$password" --decrypt "$file" "$output"; then
         echo -e "${GREEN}✅ Decrypted: ${RESET}$output"
       else
         echo -e "${RED}❌ Failed to decrypt: $file ${RESET}"
@@ -613,7 +642,7 @@ main() {
 
     else # encrypt
       output=$(safe_output_name "${base}_locked" "pdf")
-      if qpdf --encrypt "$password" "$password" 256 -- "$file" "$output"; then
+      if run_qpdf --encrypt "$password" "$password" 256 -- "$file" "$output"; then
         echo -e "${GREEN}🔐 Encrypted: ${RESET}$output"
       else
         echo -e "${RED}❌ Failed to encrypt: $file ${RESET}"
